@@ -1,4 +1,4 @@
-"""Standalone FastAPI entrypoint for CloudMoon on Render."""
+"""Standalone FastAPI entrypoint for CloudMoon on Render (with Render-backed activity stats)."""
 from __future__ import annotations
 
 import asyncio
@@ -12,6 +12,11 @@ from fastapi.responses import RedirectResponse
 import cloudmoon_proxy
 
 _CORE_CLIENT: httpx.AsyncClient | None = None
+_STATS_UPSTREAM_URL = (
+    os.getenv("STATS_UPSTREAM_URL", "")
+    or os.getenv("ACTIVITY_UPSTREAM_URL", "")
+    or os.getenv("MAKA_STATS_URL", "")
+).strip().rstrip("/")
 
 
 def _get_core_client() -> httpx.AsyncClient:
@@ -28,6 +33,11 @@ def _get_core_client() -> httpx.AsyncClient:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     try:
+        try:
+            import activity_persistence_proxy
+            activity_persistence_proxy.ensure_started()
+        except Exception:
+            pass
         yield
     finally:
         if _CORE_CLIENT is not None and not _CORE_CLIENT.is_closed:
@@ -36,6 +46,41 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="CloudMoon Standalone", lifespan=lifespan)
 app.include_router(cloudmoon_proxy.router)
+
+import activity_proxy  # noqa: E402
+
+app.include_router(activity_proxy.router)
+
+
+async def _forward_heartbeat_to_upstream(body: bytes, content_type: str, user_agent: str, origin: str) -> None:
+    if not _STATS_UPSTREAM_URL:
+        return
+    try:
+        headers = {"Content-Type": content_type or "application/json"}
+        if user_agent:
+            headers["User-Agent"] = user_agent
+        if origin:
+            headers["X-Forwarded-Origin"] = origin
+        await _get_core_client().post(
+            f"{_STATS_UPSTREAM_URL}/activity/heartbeat",
+            content=body,
+            headers=headers,
+            timeout=httpx.Timeout(connect=3.0, read=5.0, write=5.0, pool=3.0),
+        )
+    except Exception:
+        pass
+
+
+if _STATS_UPSTREAM_URL:
+    @app.middleware("http")
+    async def relay_stats_heartbeat_middleware(request: Request, call_next):
+        if request.url.path == "/activity/heartbeat" and request.method == "POST":
+            body = await request.body()
+            ua = request.headers.get("user-agent", "")
+            ct = request.headers.get("content-type", "application/json")
+            origin = activity_proxy.extract_request_origin(request)
+            asyncio.create_task(_forward_heartbeat_to_upstream(body, ct, ua, origin))
+        return await call_next(request)
 
 
 @app.get("/", include_in_schema=False)
@@ -49,11 +94,6 @@ async def root_redirect(request: Request):
 @app.get("/healthz", include_in_schema=False)
 async def health():
     return {"ok": True, "service": "cloudmoon"}
-
-
-@app.post("/activity/heartbeat", include_in_schema=False)
-async def activity_heartbeat_stub():
-    return Response(status_code=204)
 
 
 @app.get("/design-system/m3.css", include_in_schema=False)
